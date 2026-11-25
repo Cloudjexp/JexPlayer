@@ -104,6 +104,7 @@ internal fun PlayerScreen(
     val isPlaying by viewModel.isPlaying.collectAsState()
     val isShuffleEnabled by viewModel.isShuffleEnabled.collectAsState()
     val repeatMode by viewModel.repeatMode.collectAsState()
+    val playbackError by viewModel.playbackError.collectAsState()
     val currentPosition by viewModel.currentPosition.collectAsState()
     val duration by viewModel.duration.collectAsState()
     val audioTags by viewModel.audioTags.collectAsState()
@@ -190,6 +191,17 @@ internal fun PlayerScreen(
                     .nestedScroll(dismissConnection)
             ) {
                 PlayerTopBar(onBack = dismissState::close)
+
+                if (currentSong != null) {
+                    playbackError?.let { error ->
+                        PlaybackErrorBanner(
+                            message = error.kind.userMessage,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 4.dp)
+                        )
+                    }
+                }
 
                 if (currentSong == null) {
                     PlayerEmptyState(
@@ -339,6 +351,25 @@ private fun PlayerTopBar(onBack: () -> Unit) {
         )
 
         Spacer(modifier = Modifier.size(48.dp))
+    }
+}
+
+@Composable
+private fun PlaybackErrorBanner(
+    message: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        )
     }
 }
 

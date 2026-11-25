@@ -15,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -58,6 +59,8 @@ import com.cloudjex.jexplayer.data.model.toSong
 import com.cloudjex.jexplayer.data.repository.FolderRepository
 import com.cloudjex.jexplayer.data.repository.SafMusicScanner
 import com.cloudjex.jexplayer.data.repository.ScanOutcome
+import com.cloudjex.jexplayer.playback.PlaybackError
+import com.cloudjex.jexplayer.playback.PlaybackErrorPolicy
 import com.cloudjex.jexplayer.playback.PlaybackService
 import com.cloudjex.jexplayer.ui.player.FlacInfo
 import kotlinx.coroutines.Dispatchers
@@ -206,8 +209,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _isPlaying.value = isPlaying
             if (!isPlaying) {
-                maybeCommitScrobble()
-                flushListening(listeningTracker.take())
+                // Un error deja de reproducir, pero no es una escucha completada.
+                val playbackFailed =
+                    _playbackError.value != null || controller?.playerError != null
+                if (!playbackFailed) {
+                    maybeCommitScrobble()
+                    flushListening(listeningTracker.take())
+                }
             }
         }
 
@@ -215,8 +223,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isShuffleEnabled.value = shuffleModeEnabled
         }
 
+        override fun onPlayerError(error: PlaybackException) {
+            val connected = controller ?: return
+            // Si ya se inició otra pista, el estado ya no es el IDLE del fallo:
+            // evita mostrar un error viejo sobre la canción nueva.
+            if (connected.playbackState != Player.STATE_IDLE) return
+
+            _playbackError.value = PlaybackErrorPolicy.from(
+                errorCodeName = error.errorCodeName,
+                mediaId = connected.currentMediaItem?.mediaId ?: _currentSongId.value
+            )
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val songId = mediaItem?.mediaId ?: return
+            val songChanged = songId != _currentSongId.value
+            if (songChanged) {
+                _playbackError.value = null
+            }
             flushListening(listeningTracker.switchTo(songId, 0L))
             _currentSongId.value = songId
             _currentPosition.value = 0L
@@ -350,6 +374,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
+
+    /** Error de reproducción activo; `null` significa que no hay error pendiente. */
+    private val _playbackError = MutableStateFlow<PlaybackError?>(null)
+    val playbackError: StateFlow<PlaybackError?> = _playbackError.asStateFlow()
 
     private val _currentPosition = MutableStateFlow(restoredLastSong?.position ?: 0L)
     val currentPosition: StateFlow<Long> = _currentPosition.asStateFlow()
@@ -818,6 +846,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _repeatMode.value = when (controller.repeatMode) {
             Player.REPEAT_MODE_ONE -> RepeatMode.ONE
             else -> RepeatMode.OFF
+        }
+
+        // El controller no reemite errores ya existentes al añadir listeners.
+        _playbackError.value = controller.playerError?.let { error ->
+            PlaybackErrorPolicy.from(
+                errorCodeName = error.errorCodeName,
+                mediaId = controller.currentMediaItem?.mediaId
+            )
         }
     }
 
@@ -1733,6 +1769,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val queueSongs = queue ?: activeQueueSongs()
         if (song !in queueSongs) return
 
+        _playbackError.value = null
         _currentSongId.value = song.id
         _restoredSong.value = song
         _currentPosition.value = 0L
@@ -1893,6 +1930,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun togglePlayPause() {
+        // Un error deja el player en IDLE: solo en ese caso hace falta preparar
+        // antes del reintento explícito. No se toca STATE_ENDED.
+        if (_playbackError.value != null) {
+            _playbackError.value = null
+            runOnController { controller ->
+                if (controller.playbackState == Player.STATE_IDLE) {
+                    controller.prepare()
+                }
+                controller.play()
+            }
+            return
+        }
+
         runOnController { controller ->
             if (controller.isPlaying) {
                 controller.pause()
@@ -1944,6 +1994,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun navigateBy(offset: Int) {
         runOnController { controller ->
             if (controller.mediaItemCount == 0) return@runOnController
+            _playbackError.value = null
             if (offset > 0) {
                 controller.seekToNextMediaItem()
             } else {

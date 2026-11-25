@@ -25,6 +25,7 @@ internal fun MiniPlayerHost(
     val isPlaying by viewModel.isPlaying.collectAsState()
     val isShuffleEnabled by viewModel.isShuffleEnabled.collectAsState()
     val repeatMode by viewModel.repeatMode.collectAsState()
+    val playbackError by viewModel.playbackError.collectAsState()
     val songsById = remember(songs) { songs.associateBy { it.id } }
     val currentSong = songsById[currentSongId]
         ?: restoredSong?.takeIf { it.id == currentSongId }
@@ -35,6 +36,7 @@ internal fun MiniPlayerHost(
             isPlaying = isPlaying,
             isShuffleEnabled = isShuffleEnabled,
             repeatMode = repeatMode,
+            playbackErrorMessage = playbackError?.kind?.userMessage,
             onPrevious = { viewModel.previousSong() },
             onPlayPause = { viewModel.togglePlayPause() },
             onNext = { viewModel.nextSong() },
