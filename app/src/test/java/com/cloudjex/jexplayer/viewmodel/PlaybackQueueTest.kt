@@ -56,22 +56,9 @@ class PlaybackQueueTest {
     }
 
     @Test
-    fun automaticAdvanceHonorsRepeatAndEndOfList() {
-        val favorites = listOf("a", "c")
-
-        assertEquals("c", PlaybackQueue.automaticNextIds(favorites, "a", RepeatMode.OFF, false))
-        assertEquals(null, PlaybackQueue.automaticNextIds(favorites, "c", RepeatMode.OFF, false))
-        assertEquals("a", PlaybackQueue.automaticNextIds(favorites, "c", RepeatMode.ALL, false))
-        assertEquals(null, PlaybackQueue.automaticNextIds(favorites, "a", RepeatMode.ONE, false))
-    }
-
-    @Test
     fun emptyAndSingleQueuesAreSafe() {
         assertEquals(null, PlaybackQueue.navigateIds(emptyList(), "a", 1, false))
         assertEquals("a", PlaybackQueue.navigateIds(listOf("a"), "a", 1, false))
-        assertEquals("a", PlaybackQueue.automaticNextIds(
-            listOf("a"), "a", RepeatMode.ALL, false
-        ))
     }
 
     @Test
@@ -119,15 +106,6 @@ class PlaybackQueueTest {
                 PlaybackQueue.navigateIds(custom, "a", 1, true, Random(it)) in setOf("a", "c")
             )
         }
-    }
-
-    @Test
-    fun automaticAdvanceStaysInsideCustomQueue() {
-        val custom = listOf("a", "c")
-
-        assertEquals("c", PlaybackQueue.automaticNextIds(custom, "a", RepeatMode.OFF, false))
-        assertEquals(null, PlaybackQueue.automaticNextIds(custom, "c", RepeatMode.OFF, false))
-        assertEquals("a", PlaybackQueue.automaticNextIds(custom, "c", RepeatMode.ALL, false))
     }
 
     @Test

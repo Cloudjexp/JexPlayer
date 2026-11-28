@@ -223,6 +223,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isShuffleEnabled.value = shuffleModeEnabled
         }
 
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _repeatMode.value = PlaybackRepeatPolicy.fromPlayerMode(repeatMode)
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             val connected = controller ?: return
             // Si ya se inició otra pista, el estado ya no es el IDLE del fallo:
@@ -254,12 +258,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 // Los tags se cargan solos en cada cambio de canción, así están
                 // disponibles en cualquier pantalla sin que la UI lo pida.
                 cargarAudioTags(song)
-            }
-        }
-
-        override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_ENDED) {
-                onSongCompleted()
             }
         }
     }
@@ -843,10 +841,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _currentPosition.value = controller.currentPosition.coerceAtLeast(0L)
         _isPlaying.value = controller.isPlaying
         _isShuffleEnabled.value = controller.shuffleModeEnabled
-        _repeatMode.value = when (controller.repeatMode) {
-            Player.REPEAT_MODE_ONE -> RepeatMode.ONE
-            else -> RepeatMode.OFF
-        }
+        _repeatMode.value = PlaybackRepeatPolicy.fromPlayerMode(controller.repeatMode)
 
         // El controller no reemite errores ya existentes al añadir listeners.
         _playbackError.value = controller.playerError?.let { error ->
@@ -1876,9 +1871,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 position
             )
             controller.shuffleModeEnabled = _isShuffleEnabled.value
-            controller.repeatMode = if (_repeatMode.value == RepeatMode.ONE) {
-                Player.REPEAT_MODE_ONE
-            } else Player.REPEAT_MODE_OFF
+            controller.repeatMode = PlaybackRepeatPolicy.toPlayerMode(_repeatMode.value)
             controller.prepare()
             controller.playWhenReady = wasPlaying
 
@@ -1971,12 +1964,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyRepeatModeToPlayer() {
-        val mode = when (_repeatMode.value) {
-            RepeatMode.ONE -> Player.REPEAT_MODE_ONE
-
-            RepeatMode.ALL,
-            RepeatMode.OFF -> Player.REPEAT_MODE_OFF
-        }
+        val mode = PlaybackRepeatPolicy.toPlayerMode(_repeatMode.value)
 
         runOnController { controller ->
             controller.repeatMode = mode
@@ -2030,28 +2018,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     e
                 )
             }
-        }
-    }
-
-    /**
-     * Avance automático al terminar una canción (STATE_ENDED), respetando Repeat.
-     * Repeat ONE lo maneja ExoPlayer de forma nativa (REPEAT_MODE_ONE).
-     */
-    private fun onSongCompleted() {
-        maybeCommitScrobble()
-        if (_repeatMode.value == RepeatMode.ONE) return
-
-        // La cola de Media3 es la fuente de verdad. No se vuelve a construir
-        // al terminar una canción, lo que también conserva el orden contextual
-        // de una carpeta, álbum o lista personalizada.
-        runOnController { controller ->
-            if (controller.mediaItemCount == 0) return@runOnController
-            if (_repeatMode.value == RepeatMode.OFF && !controller.hasNextMediaItem()) {
-                return@runOnController
-            }
-            controller.seekToNextMediaItem()
-            controller.prepare()
-            controller.play()
         }
     }
 

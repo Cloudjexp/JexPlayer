@@ -117,30 +117,4 @@ internal object PlaybackQueue {
         if (currentIndex == -1) return null
         return ids[(currentIndex + offset).mod(ids.size)]
     }
-
-    fun automaticNext(
-        songs: List<Song>,
-        currentSongId: String?,
-        repeatMode: RepeatMode,
-        shuffle: Boolean,
-        random: Random = Random.Default
-    ): Song? = songs.firstOrNull {
-        it.id == automaticNextIds(
-            songs.map(Song::id), currentSongId, repeatMode, shuffle, random
-        )
-    }
-
-    internal fun automaticNextIds(
-        ids: List<String>,
-        currentId: String?,
-        repeatMode: RepeatMode,
-        shuffle: Boolean,
-        random: Random = Random.Default
-    ): String? = when (repeatMode) {
-        RepeatMode.ONE -> null // ExoPlayer lo repite nativamente.
-        RepeatMode.ALL -> navigateIds(ids, currentId, 1, shuffle, random)
-        RepeatMode.OFF -> if (shuffle) {
-            navigateIds(ids, currentId, 1, true, random)
-        } else ids.getOrNull(ids.indexOf(currentId) + 1)
-    }
 }
