@@ -50,3 +50,9 @@ Android local music player: SAF folder picker -> recursive scan -> Media3/ExoPla
 - Manifest needs `READ_MEDIA_AUDIO`, legacy `READ_EXTERNAL_STORAGE` (<=32), `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `POST_NOTIFICATIONS`, and `INTERNET` (update checker); keep them in sync with playback/update changes.
 - The app is offline-first except the GitHub release check; don't add a backend or network dependency for core library/playback features.
 - `desing/` (sic) contains committed design mockups; it is not part of the build.
+
+## Seguridad de credenciales de firma
+- Ningún agente debe leer, imprimir, resumir ni transmitir el contenido de `keystore.properties`, `*.jks`, `*.keystore`, `*.p12` o `*.pfx`, ni las variables `JEXPLAYER_*` relacionadas con la firma.
+- No uses `cat`, `grep`, `strings`, `xxd`, `env`, `printenv`, `keytool`, `apksigner` ni comandos equivalentes para inspeccionar esos secretos. La firma se realiza fuera del agente o en el entorno de CI; si hace falta, pide intervención humana.
+- No incluyas secretos en prompts, logs, issues, commits, capturas ni en la conversación.
+- No explores el directorio donde vive el keystore desde el agente.

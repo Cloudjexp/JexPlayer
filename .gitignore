@@ -11,6 +11,9 @@
 
 # Local Android SDK and signing configuration
 local.properties
+/keystore.properties
+/keystore.properties.local
+/keystore/
 **/keystore.properties
 **/signing.properties
 **/*-signing.properties
@@ -38,3 +41,6 @@ Thumbs.db
 
 # Design mockups (kept for the repository's existing layout)
 /design/
+
+# Private release documentation
+docs/release/
