@@ -270,7 +270,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 ?: _songs.value.find { it.id == songId }
                 ?: mediaItem?.toSongFallback())?.let { song ->
                 _restoredSong.value = song
-                lastSongStore.save(song, 0L)
+                lastSongStore.save(song, 0L, playbackContext)
                 _duration.value = song.duration
                 registerPlayStart(song.id, song.duration)
                 // Los tags se cargan solos en cada cambio de canción, así están
@@ -845,7 +845,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             (_songs.value.find { it.id == songId }
                 ?: controller.currentMediaItem?.toSongFallback())?.let { song ->
                 _restoredSong.value = song
-                lastSongStore.save(song, controller.currentPosition)
+                lastSongStore.save(song, controller.currentPosition, playbackContext)
                 _duration.value = song.duration
                 cargarAudioTags(song)
             }
@@ -1022,7 +1022,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _restoredSong.value = songs[targetIndex]
         _currentPosition.value = saved.position
         _duration.value = songs[targetIndex].duration
-        lastSongStore.save(songs[targetIndex], saved.position)
+        lastSongStore.save(songs[targetIndex], saved.position, playbackContext)
         cargarAudioTags(songs[targetIndex])
     }
 
@@ -1894,7 +1894,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _restoredSong.value = song
         _currentPosition.value = 0L
         _duration.value = song.duration
-        lastSongStore.save(song, 0L)
+        lastSongStore.save(song, 0L, playbackContext)
         registerPlayStart(song.id, song.duration)
         playbackRestored = true
         cargarAudioTags(song)
@@ -2052,7 +2052,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _restoredSong.value = targetSong
                 _currentPosition.value = 0L
                 _duration.value = targetSong.duration
-                lastSongStore.save(targetSong, 0L)
+                lastSongStore.save(targetSong, 0L, queueContext)
                 cargarAudioTags(targetSong)
             }
         }
@@ -2202,7 +2202,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun seekTo(position: Long) {
         _currentPosition.value = position
         listeningTracker.onSeek(position)
-        _restoredSong.value?.let { lastSongStore.save(it, position) }
+        _restoredSong.value?.let { lastSongStore.save(it, position, playbackContext) }
         runOnController { controller ->
             controller.seekTo(position)
         }
@@ -2225,7 +2225,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         _currentPosition.value = position
                         _duration.value = controller.duration.coerceAtLeast(0L)
                         _restoredSong.value?.let {
-                            lastSongStore.save(it, position)
+                            lastSongStore.save(it, position, playbackContext)
                         }
                         listeningTracker.onSample(_currentSongId.value, position, true)
                         maybeCommitScrobble()
@@ -2250,7 +2250,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         controller?.removeListener(playerListener)
         controller = null
         pendingAction = null
-        _restoredSong.value?.let { lastSongStore.save(it, _currentPosition.value) }
+        _restoredSong.value?.let { lastSongStore.save(it, _currentPosition.value, playbackContext) }
         MediaController.releaseFuture(controllerFuture)
     }
 }
