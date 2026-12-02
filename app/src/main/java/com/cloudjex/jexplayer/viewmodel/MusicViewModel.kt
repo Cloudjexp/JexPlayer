@@ -194,6 +194,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var adHocSnapshot: ActiveQueueSnapshot? = null
     private var adHocSnapshotLoading = false
     private var adHocSnapshotLoadJob: Job? = null
+
+    /**
+     * Snapshot leído para la sesión persistida (arranque en frío). Es
+     * independiente de [adHocSnapshot], que pertenece a la adopción de una
+     * sesión viva, para que ambas cargas no se pisen.
+     */
+    private var restoredSnapshot: ActiveQueueSnapshot? = null
+
+    /** `queueId` cuya lectura ya terminó; `null` si todavía no se intentó. */
+    private var restoredSnapshotFor: String? = null
+
+    /** Lectura en curso; evita cargas duplicadas. */
+    private var restoredSnapshotJob: Job? = null
+
     private val queuePersistenceMutex = Mutex()
     private val queuePersistenceGate = QueuePersistenceGate()
 
@@ -416,6 +430,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val favoriteIds: StateFlow<Set<String>> =
         _favoriteIds.asStateFlow()
 
+    /**
+     * `false` hasta que el flujo de favoritos emite su primer valor real.
+     * Solo se usa en el hilo principal: la restauración no debe materializar
+     * una cola de Favoritos con el conjunto todavía vacío.
+     */
+    private var favoritesReady = false
+
     private val _customLibraries =
         MutableStateFlow<List<CustomLibrary>>(emptyList())
     val customLibraries: StateFlow<List<CustomLibrary>> =
@@ -533,7 +554,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 // reproduciendo tras cerrar la Activity), los Player.Listener no
                 // reciben el estado actual. Lo leemos una vez de forma explícita.
                 syncStateFromController(connected)
-                restorePlaybackIfNeeded(connected)
+                maybeRestorePlayback()
 
                 pendingAction?.let { action ->
                     action(connected)
@@ -562,7 +583,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (playbackContext != previousContext && libraryScanCompleted) {
                     syncActiveQueue()
                 }
-                restorePlaybackIfNeeded(connected)
+                maybeRestorePlayback()
             }
         }
 
@@ -585,10 +606,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
                     val changed = _favoriteIds.value != ids
                     _favoriteIds.value = ids
+                    val firstEmission = !favoritesReady
+                    favoritesReady = true
                     controller?.let(::inferPlaybackContext)
                     if (changed && playbackContext == PlaybackContext.Favorites) {
                         syncActiveQueue()
                     }
+                    if (firstEmission) maybeRestorePlayback()
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -959,6 +983,38 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Lee el snapshot que corresponde a la sesión persistida.
+     *
+     * Solo la primera llamada para un [queueId] lanza la lectura; mientras
+     * tanto no se duplica trabajo. Al terminar se fija [restoredSnapshotFor]
+     * aunque no haya snapshot, de modo que "cargando" y "no existe" nunca se
+     * confundan. No toca [adHocSnapshot] ni [adHocSnapshotLoadJob]: esos
+     * pertenecen a la adopción de una sesión viva.
+     *
+     * Debe llamarse desde el hilo principal.
+     */
+    private fun ensureRestoredAdHocSnapshot(queueId: String) {
+        if (restoredSnapshotFor == queueId) return
+        if (restoredSnapshotJob?.isActive == true) return
+
+        restoredSnapshotJob = viewModelScope.launch {
+            val stored = try {
+                activeQueueStore.load()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
+            }
+
+            // Un snapshot de otro queueId no sirve para esta sesión: se
+            // registra la lectura como terminada y sin snapshot válido.
+            restoredSnapshot = stored?.takeIf { it.queueId == queueId }
+            restoredSnapshotFor = queueId
+            maybeRestorePlayback()
+        }
+    }
+
     private fun controllerMediaIds(controller: MediaController): List<String> =
         (0 until controller.mediaItemCount).map {
             controller.getMediaItemAt(it).mediaId
@@ -1024,6 +1080,156 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _duration.value = songs[targetIndex].duration
         lastSongStore.save(songs[targetIndex], saved.position, playbackContext)
         cargarAudioTags(songs[targetIndex])
+    }
+
+    /**
+     * Punto único de restauración tras la muerte del proceso.
+     *
+     * Es idempotente: [playbackRestored] corta cualquier reevaluación una vez
+     * atendida la sesión. Solo aplica cambios cuando
+     * [PlaybackRestorePolicy] dispone de todos los datos y el controller ya
+     * está conectado; nunca usa `pendingAction`, así que no interfiere con C5.
+     */
+    private fun maybeRestorePlayback() {
+        if (playbackRestored) return
+        val connected = controller ?: return
+
+        val liveSessionActive = connected.currentMediaItem != null
+        val persisted = restoredLastSong
+        val persistedAdHoc = persisted?.context as? PlaybackContext.AdHoc
+
+        // Mientras la lectura del snapshot no haya terminado no se evalúa la
+        // política: un `null` provisional se interpretaría como ausente.
+        if (!liveSessionActive && persistedAdHoc != null &&
+            restoredSnapshotFor != persistedAdHoc.queueId
+        ) {
+            ensureRestoredAdHocSnapshot(persistedAdHoc.queueId)
+            return
+        }
+
+        val librarySongs = visibleLibrarySongs()
+        val decision = PlaybackRestorePolicy.resolve(
+            session = persisted?.let { state ->
+                PersistedPlaybackSession(
+                    context = state.context,
+                    songId = state.song.id,
+                    positionMs = state.position
+                )
+            },
+            snapshot = restoredSnapshot,
+            librarySongIds = librarySongs.map(Song::id),
+            libraryDurationsMs = librarySongs.associate { it.id to it.duration },
+            favoriteIds = _favoriteIds.value,
+            customLibrarySongIds = _customLibraries.value.associate { it.id to it.songIds },
+            // Conservador hasta el paso 4: no se usa `_isLibraryInitialized`
+            // porque puede ser `true` con la biblioteca vacía.
+            libraryReady = libraryQueueReady,
+            favoritesReady = favoritesReady,
+            customLibrariesReady = _customLibrariesReady.value,
+            liveSessionActive = liveSessionActive
+        )
+
+        when (decision) {
+            PlaybackRestoreDecision.Wait -> Unit
+
+            PlaybackRestoreDecision.AlreadyRestored -> playbackRestored = true
+
+            PlaybackRestoreDecision.ClearSession -> clearRestoredSession(connected)
+
+            is PlaybackRestoreDecision.Restore ->
+                applyRestoredSession(connected, decision, librarySongs)
+        }
+    }
+
+    /**
+     * Aplica una decisión [PlaybackRestoreDecision.Restore] con la cola ya
+     * materializada. Si la aplicación falla, no marca la restauración ni deja
+     * el contexto cambiado: el próximo hito vuelve a intentarlo.
+     */
+    private fun applyRestoredSession(
+        controller: MediaController,
+        decision: PlaybackRestoreDecision.Restore,
+        librarySongs: List<Song>
+    ) {
+        // Salvaguarda: nunca aplicar sobre una sesión viva, aunque la decisión
+        // llegue desincronizada. El rollback de abajo asume que el intento
+        // partió sin sesión.
+        if (controller.currentMediaItem != null) return
+
+        val songsById = librarySongs.associateBy { it.id }
+        val songs = decision.songIds.mapNotNull(songsById::get)
+        if (songs.size != decision.songIds.size || decision.songIndex !in songs.indices) {
+            return
+        }
+
+        val target = songs[decision.songIndex]
+        val previousContext = playbackContext
+        val previousSnapshot = adHocSnapshot
+
+        playbackContext = decision.context
+        adHocSnapshot =
+            if (decision.context is PlaybackContext.AdHoc) restoredSnapshot else null
+
+        try {
+            controller.setMediaItems(
+                songs.map { song -> song.toMediaItem(decision.context) },
+                decision.songIndex,
+                decision.positionMs
+            )
+            controller.shuffleModeEnabled = _isShuffleEnabled.value
+            controller.prepare()
+            controller.playWhenReady = false
+            controller.pause()
+        } catch (_: Exception) {
+            playbackContext = previousContext
+            adHocSnapshot = previousSnapshot
+            // `setMediaItems` pudo aplicarse antes del fallo: se vacía el
+            // controller para que el próximo hito reintente en lugar de
+            // confundir el estado parcial con una sesión viva.
+            runCatching {
+                if (controller.mediaItemCount > 0 || controller.currentMediaItem != null) {
+                    controller.clearMediaItems()
+                    controller.pause()
+                }
+            }
+            return
+        }
+
+        playbackRestored = true
+        _currentSongId.value = target.id
+        _restoredSong.value = target
+        _currentPosition.value = decision.positionMs
+        _duration.value = target.duration
+        listeningTracker.switchTo(target.id, decision.positionMs)
+        lastSongStore.save(target, decision.positionMs, decision.context)
+        cargarAudioTags(target)
+    }
+
+    /**
+     * Descarta la sesión persistida cuando no queda nada recuperable. Nunca
+     * toca una sesión viva ni borra `active_queue.json`: un reescaneo puede
+     * recuperar las canciones.
+     */
+    private fun clearRestoredSession(controller: MediaController) {
+        if (controller.currentMediaItem != null) {
+            // Sesión viva no detectada antes: se conserva intacta.
+            playbackRestored = true
+            return
+        }
+
+        if (controller.mediaItemCount > 0) {
+            controller.clearMediaItems()
+            controller.pause()
+        }
+
+        playbackContext = PlaybackContext.Library
+        adHocSnapshot = null
+        _currentSongId.value = null
+        _restoredSong.value = null
+        _currentPosition.value = 0L
+        _duration.value = 0L
+        lastSongStore.clear()
+        playbackRestored = true
     }
 
     fun onFolderSelected(uri: Uri?) {
@@ -1092,6 +1298,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             setCanonicalSongs(visibleCache(folders).map { it.toSong() })
+            // Hito "caché publicada". Hasta el paso 4 la disponibilidad sigue
+            // siendo `libraryQueueReady`, así que aquí normalmente espera.
+            maybeRestorePlayback()
 
             updateLibrary(folders, cause)
         }
@@ -1467,7 +1676,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        controller?.let { restorePlaybackIfNeeded(it) }
+        maybeRestorePlayback()
 
         if (merged != cachedEntries) {
             cachedEntries = merged
