@@ -19,6 +19,8 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.cloudjex.jexplayer.data.local.ActiveQueueSnapshot
+import com.cloudjex.jexplayer.data.local.ActiveQueueStore
 import com.cloudjex.jexplayer.data.local.AlbumArtStore
 import com.cloudjex.jexplayer.data.local.AppearancePreferenceStore
 import com.cloudjex.jexplayer.data.local.CustomLibrariesStore
@@ -188,6 +190,21 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val audioTechnicalInfoCache = ConcurrentHashMap<String, AudioTechnicalInfo>()
     private var playbackRestored = false
     private var playbackContext: PlaybackContext = PlaybackContext.Library
+    private val activeQueueStore = ActiveQueueStore.from(appContext)
+    private var adHocSnapshot: ActiveQueueSnapshot? = null
+    private var adHocSnapshotLoading = false
+    private var adHocSnapshotLoadJob: Job? = null
+    private val queuePersistenceMutex = Mutex()
+    private val queuePersistenceGate = QueuePersistenceGate()
+
+    /**
+     * `true` si la última operación de persistencia de cola falló. C4 debe
+     * tratar el snapshot persistido como potencialmente obsoleto.
+     */
+    private var queuePersistenceFailed = false
+
+    internal val hasQueuePersistenceFailed: Boolean
+        get() = queuePersistenceFailed
 
     /**
      * Caché en disco tal como la conoce el ViewModel. El flujo espejo permite
@@ -201,6 +218,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     private var cacheLoaded = false
     private var libraryScanCompleted = false
+    private var libraryQueueReady = false
     private var canonicalSongs: List<Song> = emptyList()
     private var librarySortJob: Job? = null
 
@@ -864,10 +882,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val extras = taggedItem.mediaMetadata.extras
         val taggedContext = PlaybackContext.fromMetadata(
             type = extras?.getString(PlaybackContext.METADATA_CONTEXT_TYPE),
-            libraryId = extras?.getString(PlaybackContext.METADATA_LIBRARY_ID)
+            libraryId = extras?.getString(PlaybackContext.METADATA_LIBRARY_ID),
+            queueId = extras?.getString(PlaybackContext.METADATA_QUEUE_ID)
         )
 
-        playbackContext = when {
+        val inferredContext = when {
             taggedContext is PlaybackContext.Custom &&
                 _customLibrariesReady.value &&
                 _customLibraries.value.none { it.id == taggedContext.libraryId } ->
@@ -877,7 +896,73 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
             else -> inferLegacyContext(controller)
         }
+
+        applyInferredContext(inferredContext, controller)
     }
+
+    /**
+     * Adopta el contexto de una sesión viva. Para AdHoc, arranca con un
+     * snapshot de respaldo tomado del controller y lo sustituye por el
+     * snapshot original del store si su queueId coincide. Nunca escribe en el
+     * store: C4 se encarga de la restauración persistente.
+     */
+    private fun applyInferredContext(context: PlaybackContext, controller: MediaController) {
+        playbackContext = context
+        val adHoc = context as? PlaybackContext.AdHoc
+        if (adHoc == null) {
+            adHocSnapshotLoadJob?.cancel()
+            adHocSnapshotLoadJob = null
+            adHocSnapshotLoading = false
+            adHocSnapshot = null
+            return
+        }
+
+        if (adHocSnapshot?.queueId == adHoc.queueId) return
+
+        val controllerIds = controllerMediaIds(controller)
+        adHocSnapshot = resolveRestoredAdHocSnapshot(
+            stored = null,
+            queueId = adHoc.queueId,
+            controllerMediaIds = controllerIds
+        )
+        startAdHocSnapshotLoad(adHoc.queueId, controllerIds)
+    }
+
+    private fun startAdHocSnapshotLoad(queueId: String, fallbackIds: List<String>) {
+        adHocSnapshotLoadJob?.cancel()
+        adHocSnapshotLoading = true
+        adHocSnapshotLoadJob = viewModelScope.launch {
+            try {
+                val stored = activeQueueStore.load()
+                if ((playbackContext as? PlaybackContext.AdHoc)?.queueId != queueId) {
+                    return@launch
+                }
+
+                adHocSnapshot = resolveRestoredAdHocSnapshot(
+                    stored = stored,
+                    queueId = queueId,
+                    controllerMediaIds = fallbackIds
+                )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // Se conserva el respaldo tomado del controller.
+            } finally {
+                if ((playbackContext as? PlaybackContext.AdHoc)?.queueId == queueId) {
+                    adHocSnapshotLoading = false
+                }
+            }
+
+            if ((playbackContext as? PlaybackContext.AdHoc)?.queueId == queueId) {
+                syncActiveQueue()
+            }
+        }
+    }
+
+    private fun controllerMediaIds(controller: MediaController): List<String> =
+        (0 until controller.mediaItemCount).map {
+            controller.getMediaItemAt(it).mediaId
+        }
 
     private fun inferLegacyContext(controller: MediaController): PlaybackContext {
         val ids = (0 until controller.mediaItemCount).map {
@@ -1309,9 +1394,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun updateLibrary(folders: List<Uri>, cause: LibraryReloadCause) {
         libraryScanCompleted = false
+        libraryQueueReady = false
 
         if (folders.isEmpty()) {
             setCanonicalSongs(emptyList())
+            // Espera a que publishSortedLibrary publique la lista vacía.
+            librarySortJob?.join()
+            libraryQueueReady = true
             syncActiveQueue()
             libraryScanCompleted = true
             _isScanning.value = false
@@ -1358,6 +1447,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (shouldRepublishLibrary(merged, baselineEntries)) {
             setCanonicalSongs(merged.map { it.toSong() })
         }
+        // Espera a que publishSortedLibrary publique la lista ordenada.
+        librarySortJob?.join()
+        libraryQueueReady = true
         syncActiveQueue()
         libraryScanCompleted = true
         _isScanning.value = false
@@ -1755,14 +1847,47 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         context: PlaybackContext?,
         queue: List<Song>? = null
     ) {
-        if (context != null) playbackContext = context
-        if (playbackContext is PlaybackContext.Custom && !_customLibrariesReady.value) {
+        val requestedContext = context ?: playbackContext
+        if (requestedContext is PlaybackContext.Custom && !_customLibrariesReady.value) {
             return
         }
 
-        val queueContext = playbackContext
+        val decision = QueueStartPolicy.resolve(
+            requestedContext = requestedContext,
+            requestedSongId = song.id,
+            requestedSongIds = queue?.map { it.id },
+            librarySongIds = visibleLibrarySongs().map { it.id },
+            currentContext = playbackContext,
+            currentSnapshot = adHocSnapshot,
+            newQueueId = { UUID.randomUUID().toString() }
+        )
+        if (decision is QueueStartDecision.SongNotInQueue) return
+
+        val start = decision as QueueStartDecision.Start
+        if (queue != null && song !in queue) return
+
+        val previousContext = playbackContext
+        val previousSnapshot = adHocSnapshot
+        val previousAdHocQueueId = (previousContext as? PlaybackContext.AdHoc)?.queueId
+        val nextAdHocQueueId = (start.context as? PlaybackContext.AdHoc)?.queueId
+        if (previousAdHocQueueId != nextAdHocQueueId) {
+            adHocSnapshotLoadJob?.cancel()
+            adHocSnapshotLoadJob = null
+            adHocSnapshotLoading = false
+        }
+
+        playbackContext = start.context
+        adHocSnapshot = start.snapshot
+
+        val queueContext = start.context
         val queueSongs = queue ?: activeQueueSongs()
-        if (song !in queueSongs) return
+        if (song !in queueSongs) {
+            playbackContext = previousContext
+            adHocSnapshot = previousSnapshot
+            return
+        }
+
+        persistQueue(start.persistence)
 
         _playbackError.value = null
         _currentSongId.value = song.id
@@ -1800,11 +1925,49 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Serializa las escrituras del snapshot de cola y descarta operaciones
+     * obsoletas. El último cambio de cola es el único que puede quedar
+     * persistido.
+     */
+    private fun persistQueue(action: QueuePersistenceAction) {
+        if (action == QueuePersistenceAction.None) return
+
+        val token = queuePersistenceGate.next()
+        viewModelScope.launch {
+            queuePersistenceMutex.withLock {
+                if (!queuePersistenceGate.isCurrent(token)) return@withLock
+
+                val success = try {
+                    when (action) {
+                        is QueuePersistenceAction.Save -> activeQueueStore.save(action.snapshot)
+                        QueuePersistenceAction.Clear -> activeQueueStore.clear()
+                        QueuePersistenceAction.None -> true
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    false
+                }
+
+                if (queuePersistenceGate.isCurrent(token)) {
+                    queuePersistenceFailed = !success
+                }
+            }
+        }
+    }
+
     private fun activeQueueSongs(): List<Song> {
         val customLibrarySongIds =
             (playbackContext as? PlaybackContext.Custom)?.let { context ->
                 _customLibraries.value
                     .firstOrNull { it.id == context.libraryId }
+                    ?.songIds
+            }.orEmpty()
+        val adHocSongIds =
+            (playbackContext as? PlaybackContext.AdHoc)?.let { context ->
+                adHocSnapshot
+                    ?.takeIf { it.queueId == context.queueId }
                     ?.songIds
             }.orEmpty()
 
@@ -1813,17 +1976,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             // _songs es la lista visible y ya respeta el orden elegido por el
             // usuario. Las listas personalizadas sustituyen este orden con su
             // propia secuencia persistida en PlaybackQueue.
-            library = _songs.value.ifEmpty { canonicalSongs },
+            library = visibleLibrarySongs(),
             favoriteIds = _favoriteIds.value,
-            customLibrarySongIds = customLibrarySongIds
+            customLibrarySongIds = customLibrarySongIds,
+            adHocSongIds = adHocSongIds
         )
     }
+
+    private fun visibleLibrarySongs(): List<Song> =
+        _songs.value.ifEmpty { canonicalSongs }
 
     /** Actualiza Media3 solo cuando la lista contextual cambió. */
     private fun syncActiveQueue() {
         runOnController { controller ->
             if (playbackContext is PlaybackContext.Custom &&
                 !_customLibrariesReady.value
+            ) {
+                return@runOnController
+            }
+            if (playbackContext is PlaybackContext.AdHoc &&
+                (adHocSnapshotLoading || !libraryQueueReady)
             ) {
                 return@runOnController
             }
@@ -1895,6 +2067,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         val expectedType = PlaybackContext.metadataType(context)
         val expectedLibraryId = PlaybackContext.metadataLibraryId(context)
+        val expectedQueueId = PlaybackContext.metadataQueueId(context)
 
         for (index in songs.indices) {
             val item = controller.getMediaItemAt(index)
@@ -1905,6 +2078,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 return false
             }
             if (extras?.getString(PlaybackContext.METADATA_LIBRARY_ID) != expectedLibraryId) {
+                return false
+            }
+            if (expectedQueueId != null &&
+                extras?.getString(PlaybackContext.METADATA_QUEUE_ID) != expectedQueueId
+            ) {
                 return false
             }
         }
@@ -2088,6 +2266,9 @@ private fun Song.toMediaItem(context: PlaybackContext): MediaItem {
         )
         PlaybackContext.metadataLibraryId(context)?.let { libraryId ->
             putString(PlaybackContext.METADATA_LIBRARY_ID, libraryId)
+        }
+        PlaybackContext.metadataQueueId(context)?.let { queueId ->
+            putString(PlaybackContext.METADATA_QUEUE_ID, queueId)
         }
     }
     val metadata = MediaMetadata.Builder()
